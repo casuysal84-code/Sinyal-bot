@@ -15,7 +15,7 @@ SYMBOLS = {                      # Bildirimde görünen ad : Kraken çifti
     "ETHUSD": "ETHUSD",
     "ALTIN (PAXG)": "PAXGUSD",   # PAXG altına bağlı token, XM'deki XAUUSD'den birkaç dolar farklı olabilir
 }
-INTERVAL       = 60      # mum süresi (dakika). 60 = 1 saat
+INTERVAL       = 15      # mum süresi (dakika). 60 = 1 saat
 STRENGTH       = 5       # dip/tepe için sol-sağ mum sayısı
 ATR_PERIOD     = 14
 ATR_BUF        = 0.2     # SL'yi dipten/tepeden ne kadar uzağa koy (ATR katı)
