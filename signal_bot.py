@@ -6,7 +6,9 @@ Bu bot SENİN hesabına bağlanmaz, işlem açmaz. Sadece sinyal ve "kağıt üz
 import json
 import os
 import sys
+import time
 import urllib.request
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 # ======================= AYARLAR =======================
@@ -15,7 +17,7 @@ SYMBOLS = {                      # Bildirimde görünen ad : Kraken çifti
     "ETHUSD": "ETHUSD",
     "ALTIN (PAXG)": "PAXGUSD",   # PAXG altına bağlı token, XM'deki XAUUSD'den birkaç dolar farklı olabilir
 }
-INTERVAL       = 15      # mum süresi (dakika). 60 = 1 saat
+INTERVAL       = 15      # mum süresi (dakika). 15 = 15 dakika
 STRENGTH       = 5       # dip/tepe için sol-sağ mum sayısı
 ATR_PERIOD     = 14
 ATR_BUF        = 0.2     # SL'yi dipten/tepeden ne kadar uzağa koy (ATR katı)
@@ -28,10 +30,20 @@ MIN_EXIT_PCT   = 1.0     # ters sinyalde kapatmak için en az kâr %
 MIN_SL_PCT     = 0.25    # SL mesafesi fiyatın en az %'si olsun (kaldıraç 15 ile %3 riske izin vermesi için)
 STATE_FILE     = Path("state.json")
 TOPIC          = os.environ.get("NTFY_TOPIC", "")
+CATCHUP_SEC    = 12 * 3600   # bot geç kalırsa, en fazla bu kadar geriye bakıp kaçan sinyalleri yakalar
 # =======================================================
+
+TR_TZ = timezone(timedelta(hours=3))
+EVENT_T = None                    # işlenen mumun zamanı (gecikmeli bildirim notu için)
+
+
+def tm(t):
+    return datetime.fromtimestamp(t, TR_TZ).strftime("%d.%m %H:%M")
 
 
 def notify(title, message, priority=3, tags=None):
+    if EVENT_T is not None and time.time() - EVENT_T > 2 * INTERVAL * 60 + 60:
+        message += f"\n(Olay {tm(EVENT_T)} civarında oldu, bildirim gecikmeli geldi.)"
     print(f"[{title}] {message}")
     if not TOPIC:
         return
@@ -119,56 +131,45 @@ def close_pos(state, name, pos, price, reason):
            prio, tag)
 
 
-def track_position(state, name, candles):
+def step_position(state, name, c):
+    """Açık pozisyonu TEK bir kapanmış mumla kontrol eder."""
     pos = state["pos"].get(name)
-    if not pos:
+    if not pos or c["t"] <= pos["checked"]:
         return
-    for c in candles:
-        if c["t"] <= pos["checked"]:
-            continue
-        buy = pos["side"] == "BUY"
-        hit_sl = c["l"] <= pos["sl"] if buy else c["h"] >= pos["sl"]
-        hit_tp = c["h"] >= pos["tp"] if buy else c["l"] <= pos["tp"]
-        if hit_sl:                                    # aynı mumda ikisi de olursa temkinli: SL
-            reason = "Zarar kes (SL) seviyesine gelindi." if pos["sl"] == pos["sl0"] else "Korunan seviyeye (SL) geri dönüldü."
-            close_pos(state, name, pos, pos["sl"], reason)
-            return
-        if hit_tp:
-            close_pos(state, name, pos, pos["tp"], f"Hedefe (%{TARGET_PCT:.0f}) ulaşıldı.")
-            return
-        best = c["h"] if buy else c["l"]
-        pct = pnl_pct(pos, best)
-        risk = abs(pos["entry"] - pos["sl0"])
-        if LOCK_START_PCT and pct >= LOCK_START_PCT:
-            lock = pos["entry"] + risk * LOCK_PCT / RISK_PCT * (1 if buy else -1)
-            if (buy and lock > pos["sl"]) or (not buy and lock < pos["sl"]):
-                pos["sl"] = lock
-                notify(f"KÂR KİLİTLENDİ {name}", f"Kâr %{pct:.1f}'e ulaştı. SL {f(lock)} seviyesine çekilsin (en az %{LOCK_PCT:.0f} kâr).", 4, ["lock"])
-        elif BE_PCT and pct >= BE_PCT and not pos["be"]:
-            pos["be"] = True
-            if (buy and pos["entry"] > pos["sl"]) or (not buy and pos["entry"] < pos["sl"]):
-                pos["sl"] = pos["entry"]
-                notify(f"BAŞABAŞA ÇEK {name}", f"Kâr %{pct:.1f}'e ulaştı. SL'yi giriş fiyatına ({f(pos['entry'])}) çek.", 3, ["shield"])
-        pos["checked"] = c["t"]
-    pos["checked"] = candles[-1]["t"]
+    buy = pos["side"] == "BUY"
+    hit_sl = c["l"] <= pos["sl"] if buy else c["h"] >= pos["sl"]
+    hit_tp = c["h"] >= pos["tp"] if buy else c["l"] <= pos["tp"]
+    if hit_sl:                                    # aynı mumda ikisi de olursa temkinli: SL
+        reason = "Zarar kes (SL) seviyesine gelindi." if pos["sl"] == pos["sl0"] else "Korunan seviyeye (SL) geri dönüldü."
+        close_pos(state, name, pos, pos["sl"], reason)
+        return
+    if hit_tp:
+        close_pos(state, name, pos, pos["tp"], f"Hedefe (%{TARGET_PCT:.0f}) ulaşıldı.")
+        return
+    best = c["h"] if buy else c["l"]
+    pct = pnl_pct(pos, best)
+    risk = abs(pos["entry"] - pos["sl0"])
+    if LOCK_START_PCT and pct >= LOCK_START_PCT:
+        lock = pos["entry"] + risk * LOCK_PCT / RISK_PCT * (1 if buy else -1)
+        if (buy and lock > pos["sl"]) or (not buy and lock < pos["sl"]):
+            pos["sl"] = lock
+            notify(f"KÂR KİLİTLENDİ {name}", f"Kâr %{pct:.1f}'e ulaştı. SL {f(lock)} seviyesine çekilsin (en az %{LOCK_PCT:.0f} kâr).", 4, ["lock"])
+    elif BE_PCT and pct >= BE_PCT and not pos["be"]:
+        pos["be"] = True
+        if (buy and pos["entry"] > pos["sl"]) or (not buy and pos["entry"] < pos["sl"]):
+            pos["sl"] = pos["entry"]
+            notify(f"BAŞABAŞA ÇEK {name}", f"Kâr %{pct:.1f}'e ulaştı. SL'yi giriş fiyatına ({f(pos['entry'])}) çek.", 3, ["shield"])
+    pos["checked"] = c["t"]
 
 
-def handle_signal(state, name, candles):
-    if len(candles) <= STRENGTH:
-        return
-    last = state["last_signal"].get(name)
-    if last is None:                                 # ilk çalışma: eski sinyalleri bildirme
-        state["last_signal"][name] = candles[-1 - STRENGTH]["t"]
-        return
-    sig = swing(candles)
+def on_close(state, name, window, now_price):
+    """window: bu muma kadar olan kapanmış mumlar. Dip/tepe onaylandıysa işlem açar ya da kapatır."""
+    sig = swing(window)
     if not sig:
         return
     kind, price, t = sig
-    if t <= last:                                    # zaten bildirildi
-        return
-    state["last_signal"][name] = t
-    a = atr(candles)
-    close = candles[-1]["c"]
+    a = atr(window)
+    close = window[-1]["c"]
     pos = state["pos"].get(name)
     want = "BUY" if kind == "LOW" else "SELL"
 
@@ -193,19 +194,50 @@ def handle_signal(state, name, candles):
     if risk / close * 100 < MIN_SL_PCT:               # SL çok yakın: kaldıraç 15 ile %3 risk alınamaz
         print(f"{name}: SL çok yakın (%{risk / close * 100:.2f}), sinyal atlandı.")
         return
-    state["pos"][name] = dict(side=want, entry=close, sl=sl, sl0=sl, tp=tp, be=False, checked=candles[-1]["t"])
+    state["pos"][name] = dict(side=want, entry=close, sl=sl, sl0=sl, tp=tp, be=False, checked=window[-1]["t"])
     word = "AL (dip)" if want == "BUY" else "SAT (tepe)"
+    late = f"\nŞu anki fiyat: {f(now_price)}" if window[-1]["t"] != EVENT_T or now_price != close else ""
     notify(f"{word} {name}",
-           f"Fiyat: {f(close)}\nSL: {f(sl)}\nTP: {f(tp)}\n"
+           f"Fiyat: {f(close)}\nSL: {f(sl)}\nTP: {f(tp)}{late}\n"
            f"Zarar %{RISK_PCT:.0f} / Hedef %{TARGET_PCT:.0f} (bakiyeye göre)\n"
            f"Sinyal dipten/tepeden {STRENGTH} mum sonra gelir, girmeden fiyatı kontrol et.",
            5, ["green_circle" if want == "BUY" else "red_circle"])
 
 
+def handle_signal(state, name, candles):
+    """Son çalışmadan beri kapanan TÜM mumları sırayla işler (GitHub geç kalsa da sinyal kaçmaz)."""
+    global EVENT_T
+    if len(candles) <= 2 * STRENGTH + 1:
+        return
+    newest = candles[-1]["t"]
+    last_t = state["last_t"].get(name)
+    if last_t is None:                                # ilk çalışma: geçmişi bildirme
+        pos = state["pos"].get(name)
+        last_t = pos["checked"] if pos else newest
+    cutoff = newest - CATCHUP_SEC
+    if last_t < cutoff:                               # çok eski: yakalama süresinden önceyi atla
+        old = state["pos"].get(name)
+        if old and old["checked"] < cutoff:
+            state["pos"].pop(name, None)              # çok eski kağıt işlemi sıfırla
+        last_t = cutoff
+    try:
+        for i, c in enumerate(candles):
+            if c["t"] <= last_t:
+                continue
+            EVENT_T = c["t"]
+            step_position(state, name, c)
+            on_close(state, name, candles[:i + 1], candles[-1]["c"])
+    finally:
+        EVENT_T = None
+    state["last_t"][name] = newest
+
+
 def load_state():
     if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text(encoding="utf-8")), False
-    return {"pos": {}, "last_signal": {}, "stats": {"win": 0, "loss": 0, "net": 0.0}}, True
+        st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        st.setdefault("last_t", {})
+        return st, False
+    return {"pos": {}, "last_t": {}, "stats": {"win": 0, "loss": 0, "net": 0.0}}, True
 
 
 def main():
@@ -214,7 +246,6 @@ def main():
     for name, pair in SYMBOLS.items():
         try:
             candles = fetch_candles(pair)
-            track_position(state, name, candles)
             handle_signal(state, name, candles)
         except Exception as e:
             print(f"{name} hata: {e}")
